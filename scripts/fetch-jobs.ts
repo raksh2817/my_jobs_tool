@@ -2,12 +2,15 @@ import { createClient } from "@supabase/supabase-js";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { Resend } from "resend";
 import crypto from "crypto";
-import { GeminiAnalysis, JSearchJob } from "../lib/types";
+import { GeminiAnalysis, JSearchJob, ScrapedJob } from "../lib/types";
 import { JOB_QUERIES } from "../lib/constants";
+import { runAllScrapers } from "./scrapers";
 
 // ─── Config ──────────────────────────────────────────────
 const DRY_RUN = process.env.DRY_RUN === "true";
 const DATE_POSTED = process.env.DATE_POSTED || "today";
+const SKIP_JSEARCH = process.env.SKIP_JSEARCH === "true";
+const SKIP_SCRAPERS = process.env.SKIP_SCRAPERS === "true";
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -52,6 +55,41 @@ function formatSalary(job: JSearchJob): string {
   return `${range} / ${period.toLowerCase()}`;
 }
 
+function stripHtml(html: string): string {
+  return html
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// ─── Normalize ScrapedJob → JSearchJob ───────────────────
+function scrapedToJSearch(scraped: ScrapedJob): JSearchJob {
+  const parts = scraped.location?.split(",").map((s) => s.trim()) || [];
+  return {
+    job_id: scraped.source_id,
+    job_title: scraped.title,
+    employer_name: scraped.company,
+    job_city: parts[0] || "",
+    job_state: parts[1] || "",
+    job_country: "US",
+    job_description: scraped.description || "",
+    job_apply_link: scraped.apply_link || "",
+    job_posted_at_datetime_utc: scraped.posted_at || "",
+    job_min_salary: null,
+    job_max_salary: null,
+    job_salary_currency: null,
+    job_salary_period: null,
+    job_is_remote: scraped.is_remote,
+    employer_logo: null,
+    job_publisher: scraped.source,
+  };
+}
+
 // ─── JSearch API ─────────────────────────────────────────
 async function fetchJSearchPage(
   query: string,
@@ -85,7 +123,16 @@ async function fetchJSearchPage(
   return data.data || [];
 }
 
-async function fetchAllJobs(): Promise<JSearchJob[]> {
+async function fetchAllJSearchJobs(): Promise<JSearchJob[]> {
+  if (SKIP_JSEARCH || !process.env.JSEARCH_API_KEY) {
+    console.log("⏭️  JSearch API skipped (SKIP_JSEARCH=true or no API key)");
+    return [];
+  }
+
+  console.log("\n═══════════════════════════════════════════");
+  console.log("🔎 JSEARCH API — RapidAPI source");
+  console.log("═══════════════════════════════════════════\n");
+
   const allJobs: JSearchJob[] = [];
 
   for (const query of JOB_QUERIES) {
@@ -95,7 +142,7 @@ async function fetchAllJobs(): Promise<JSearchJob[]> {
         const jobs = await fetchJSearchPage(query, page);
         console.log(`   📄 Page ${page}: ${jobs.length} results`);
         allJobs.push(...jobs);
-        await sleep(1000); // 1s delay between calls
+        await sleep(1000);
       } catch (err) {
         console.error(`   ❌ Error on page ${page}: ${err}`);
       }
@@ -108,22 +155,34 @@ async function fetchAllJobs(): Promise<JSearchJob[]> {
 // ─── Deduplication ───────────────────────────────────────
 function deduplicateJobs(jobs: JSearchJob[]): Map<string, JSearchJob> {
   const seen = new Map<string, JSearchJob>();
+  const titleCompanySet = new Set<string>();
+
   for (const job of jobs) {
     const id = makeExternalId(job.job_id, job.job_title);
-    if (!seen.has(id)) {
-      seen.set(id, job);
-    }
+    if (seen.has(id)) continue;
+
+    // Cross-source dedup by normalized title+company
+    const titleCompanyKey = `${job.job_title.toLowerCase().trim()}::${job.employer_name.toLowerCase().trim()}`;
+    if (titleCompanySet.has(titleCompanyKey)) continue;
+
+    seen.set(id, job);
+    titleCompanySet.add(titleCompanyKey);
   }
+
   return seen;
 }
 
 // ─── Gemini Analysis ─────────────────────────────────────
 async function analyzeJob(job: JSearchJob): Promise<GeminiAnalysis | null> {
+  const desc = job.job_description
+    ? stripHtml(job.job_description).substring(0, 3000)
+    : "No description";
+
   const prompt = `Analyze this job posting and return ONLY a valid JSON object.
 
 Job Title: ${job.job_title}
 Company: ${job.employer_name}
-Job Description: ${job.job_description?.substring(0, 3000) || "No description"}
+Job Description: ${desc}
 
 Return:
 {
@@ -169,7 +228,9 @@ async function saveJob(
       : null,
     source: job.job_publisher || null,
     link: job.job_apply_link || null,
-    description: job.job_description || null,
+    description: job.job_description
+      ? stripHtml(job.job_description).substring(0, 10000)
+      : null,
     skills: analysis?.skills || [],
     keywords: analysis?.keywords || [],
     sponsorship: analysis?.sponsorship || "Unknown",
@@ -191,17 +252,23 @@ async function saveJob(
 }
 
 // ─── Email ───────────────────────────────────────────────
-async function sendSummaryEmail(newCount: number) {
+async function sendSummaryEmail(
+  newCount: number,
+  sourceBreakdown: Map<string, number>
+) {
   if (!resend || !process.env.NOTIFICATION_EMAIL) {
     console.log("📧 Email not configured, skipping.");
     return;
   }
 
-  // Get total "new" count
   const { count } = await supabase
     .from("jobs")
     .select("*", { count: "exact", head: true })
     .eq("status", "new");
+
+  const breakdownHtml = Array.from(sourceBreakdown.entries())
+    .map(([src, cnt]) => `<li>${src}: <strong>${cnt}</strong></li>`)
+    .join("");
 
   try {
     await resend.emails.send({
@@ -213,6 +280,8 @@ async function sendSummaryEmail(newCount: number) {
           <h2>🎯 Daily Job Report</h2>
           <p><strong>${newCount}</strong> new jobs were added today.</p>
           <p>You now have <strong>${count || 0}</strong> jobs with "New" status waiting for review.</p>
+          <h3>Source Breakdown:</h3>
+          <ul>${breakdownHtml}</ul>
           <br/>
           <a href="${process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000"}"
              style="background: #8B5CF6; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none;">
@@ -232,22 +301,34 @@ async function main() {
   console.log("🚀 Rakshith's Job Hunter — Fetcher Script");
   console.log(`📅 Date filter: ${DATE_POSTED}`);
   console.log(`🔧 Dry run: ${DRY_RUN}`);
+  console.log(`🔎 JSearch: ${SKIP_JSEARCH ? "OFF" : "ON"}`);
+  console.log(`🕷️  Scrapers: ${SKIP_SCRAPERS ? "OFF" : "ON"}`);
   console.log("");
 
-  // Step 1: Fetch all jobs from JSearch
-  const rawJobs = await fetchAllJobs();
-  console.log(`\n📊 Total raw results: ${rawJobs.length}`);
+  // ── Step 1: Collect from all sources ─────────────────
+  const allJobs: JSearchJob[] = [];
 
-  // Step 2: Deduplicate
-  const uniqueJobs = deduplicateJobs(rawJobs);
-  console.log(`📊 Unique jobs: ${uniqueJobs.size}`);
+  // JSearch API
+  const jsearchJobs = await fetchAllJSearchJobs();
+  allJobs.push(...jsearchJobs);
 
-  // Step 3: Check which ones are already in DB
+  // Web scrapers (free APIs + HTML scraping)
+  if (!SKIP_SCRAPERS) {
+    const scrapedJobs = await runAllScrapers();
+    const normalized = scrapedJobs.map(scrapedToJSearch);
+    allJobs.push(...normalized);
+  }
+
+  console.log(`\n📊 Total raw results: ${allJobs.length}`);
+
+  // ── Step 2: Deduplicate (cross-source) ───────────────
+  const uniqueJobs = deduplicateJobs(allJobs);
+  console.log(`📊 Unique jobs (after cross-source dedup): ${uniqueJobs.size}`);
+
+  // ── Step 3: Filter out already-seen jobs ─────────────
   const existingIds = new Set<string>();
   if (!DRY_RUN) {
-    const { data } = await supabase
-      .from("jobs")
-      .select("external_id");
+    const { data } = await supabase.from("jobs").select("external_id");
     if (data) {
       data.forEach((row) => existingIds.add(row.external_id));
     }
@@ -258,8 +339,9 @@ async function main() {
   );
   console.log(`📊 New jobs to process: ${newJobs.length}\n`);
 
-  // Step 4: Analyze with Gemini and save
+  // ── Step 4: Analyze with Gemini and save ─────────────
   let savedCount = 0;
+  const sourceBreakdown = new Map<string, number>();
 
   for (const [externalId, job] of newJobs) {
     console.log(`🔬 Analyzing: ${job.job_title} @ ${job.employer_name}`);
@@ -278,6 +360,9 @@ async function main() {
     if (DRY_RUN) {
       console.log(`   ✅ [DRY RUN] Would save:`);
       console.log(
+        `      Source: ${job.job_publisher || "Unknown"}`
+      );
+      console.log(
         `      Skills: ${analysis?.skills?.join(", ") || "N/A"}`
       );
       console.log(`      Sponsorship: ${analysis?.sponsorship || "Unknown"}`);
@@ -285,20 +370,38 @@ async function main() {
         `      Experience: ${analysis?.experience_text || "N/A"}`
       );
       savedCount++;
+      const src = job.job_publisher || "Unknown";
+      sourceBreakdown.set(src, (sourceBreakdown.get(src) || 0) + 1);
     } else {
       const saved = await saveJob(job, externalId, analysis);
       if (saved) {
-        console.log(`   ✅ Saved to database`);
+        console.log(`   ✅ Saved to database (source: ${job.job_publisher})`);
         savedCount++;
+        const src = job.job_publisher || "Unknown";
+        sourceBreakdown.set(src, (sourceBreakdown.get(src) || 0) + 1);
       }
     }
   }
 
-  console.log(`\n🎉 Done! ${savedCount} new jobs saved.`);
+  // ── Step 5: Print summary ────────────────────────────
+  console.log("\n═══════════════════════════════════════════");
+  console.log("📊 FINAL REPORT");
+  console.log("═══════════════════════════════════════════");
+  console.log(`   Total collected: ${allJobs.length}`);
+  console.log(`   After dedup: ${uniqueJobs.size}`);
+  console.log(`   New (not in DB): ${newJobs.length}`);
+  console.log(`   Saved: ${savedCount}`);
+  if (sourceBreakdown.size > 0) {
+    console.log("   By source:");
+    Array.from(sourceBreakdown.entries()).forEach(([src, cnt]) => {
+      console.log(`     • ${src}: ${cnt}`);
+    });
+  }
+  console.log("═══════════════════════════════════════════\n");
 
-  // Step 5: Send summary email
+  // ── Step 6: Send summary email ───────────────────────
   if (!DRY_RUN && savedCount > 0) {
-    await sendSummaryEmail(savedCount);
+    await sendSummaryEmail(savedCount, sourceBreakdown);
   }
 }
 

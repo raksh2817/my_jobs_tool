@@ -25,4 +25,14 @@ export const JOB_QUERIES = [
   "Data Platform Engineer",
 ];
 
-export const SOURCES = ["LinkedIn", "Indeed", "Glassdoor", "ZipRecruiter"];
+export const SOURCES = [
+  "LinkedIn",
+  "Indeed",
+  "Glassdoor",
+  "ZipRecruiter",
+  "Remotive",
+  "RemoteOK",
+  "Arbeitnow",
+  "Indeed (Scraped)",
+  "SimplyHired (Scraped)",
+];

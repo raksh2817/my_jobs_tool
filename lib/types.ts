@@ -54,6 +54,20 @@ export interface GeminiAnalysis {
   is_entry_to_mid_level: boolean;
 }
 
+/** Normalized job from any scraper source (free APIs + web scraping) */
+export interface ScrapedJob {
+  source_id: string;
+  title: string;
+  company: string;
+  location: string | null;
+  description: string | null;
+  apply_link: string | null;
+  salary: string | null;
+  posted_at: string | null;
+  is_remote: boolean;
+  source: string;
+}
+
 export interface JSearchJob {
   job_id: string;
   job_title: string;
